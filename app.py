@@ -23,6 +23,25 @@ def read_master(upload):
     return {name.lower(): normalize_columns(pd.read_excel(book, sheet_name=name))
             for name in book.sheet_names}
 
+def read_team_file(upload):
+    """Read the worksheet containing the required goal columns, not blindly the first sheet."""
+    upload.seek(0)
+    if upload.name.lower().endswith(".csv"):
+        return normalize_columns(pd.read_csv(upload))
+    book = pd.ExcelFile(upload)
+    matching_empty = None
+    for sheet_name in book.sheet_names:
+        candidate = normalize_columns(pd.read_excel(book, sheet_name=sheet_name))
+        if set(REQUIRED).issubset(candidate.columns):
+            if not candidate.empty:
+                return candidate
+            if matching_empty is None:
+                matching_empty = candidate
+    if matching_empty is not None:
+        return matching_empty
+    return normalize_columns(pd.read_excel(book, sheet_name=book.sheet_names[0]))
+
+
 def make_issue(source, row_num, employee_id, column, issue, value=""):
     return {"Source_File": source, "Source_Row": row_num,
             "Employee_ID": str(employee_id) if pd.notna(employee_id) else "",
@@ -35,7 +54,11 @@ def validate_frame(raw, source, master):
     if missing_cols:
         for col in missing_cols:
             issues.append(make_issue(source, "All", "", col, "Required column is missing"))
-        return df, pd.DataFrame(issues, columns=ISSUE_COLUMNS), missing_cols
+        return df.iloc[0:0].copy(), pd.DataFrame(issues, columns=ISSUE_COLUMNS), missing_cols
+
+    if df.empty:
+        issues.append(make_issue(source, "All", "", "Rows", "No employee-goal records found"))
+        return df.copy(), pd.DataFrame(issues, columns=ISSUE_COLUMNS), []
 
     # Required fields: blank values are flagged once, and excluded from later type checks.
     blank_masks = {}
@@ -156,7 +179,7 @@ if uploads:
     valid_parts, issue_parts, summaries = [], [], []
     for upload in uploads:
         try:
-            raw = pd.read_csv(upload) if upload.name.lower().endswith(".csv") else pd.read_excel(upload)
+            raw = read_team_file(upload)
             valid, issues, missing_cols = validate_frame(raw, upload.name, master)
             if not valid.empty:
                 valid.insert(0, "Source_File", upload.name)
@@ -187,8 +210,10 @@ if uploads:
     st.dataframe(summary_df, width="stretch", hide_index=True)
 
     st.subheader("3. Issues to fix")
-    if issues_df.empty:
+    if issues_df.empty and total_rows > 0:
         st.success("No validation issues found. All uploaded records passed the configured checks.")
+    elif total_rows == 0:
+        st.warning("No employee-goal data rows were found. Check that your upload contains populated rows and the required goal columns.")
     else:
         st.dataframe(issues_df, width="stretch", hide_index=True)
         st.download_button("Download detailed error report",
@@ -207,8 +232,7 @@ if uploads:
         corrected_summaries = []
         for corrected in corrected_uploads:
             try:
-                corrected_raw = (pd.read_csv(corrected) if corrected.name.lower().endswith(".csv")
-                                 else pd.read_excel(corrected))
+                corrected_raw = read_team_file(corrected)
                 corrected_valid, corrected_issues, corrected_missing = validate_frame(
                     corrected_raw, corrected.name, master
                 )
@@ -241,8 +265,10 @@ if uploads:
                               if corrected_valid_parts else pd.DataFrame())
         st.markdown("**Corrected-file validation results**")
         st.dataframe(corrected_summary_df, width="stretch", hide_index=True)
-        if corrected_issues_df.empty:
+        if corrected_issues_df.empty and int(corrected_summary_df["Total rows"].sum()) > 0:
             st.success("All corrected-file records passed the configured checks.")
+        elif int(corrected_summary_df["Total rows"].sum()) == 0:
+            st.warning("The corrected upload contains no employee-goal data rows. Check the selected worksheet and populate the required columns.")
         else:
             st.warning("Some issues remain in the corrected files.")
             st.dataframe(corrected_issues_df, width="stretch", hide_index=True)
@@ -264,13 +290,16 @@ if uploads:
                 key="download_corrected_valid"
             )
 
+        review_valid_df = corrected_valid_df
+
     st.subheader("5. Valid records ready for review")
-    if valid_df.empty:
+    if (review_valid_df if corrected_uploads else valid_df).empty:
         st.warning("No records are currently ready for approval. Correct the flagged rows and upload the revised team file.")
     else:
-        st.dataframe(valid_df, width="stretch", hide_index=True)
+        review_df = review_valid_df if corrected_uploads else valid_df
+        st.dataframe(review_df, width="stretch", hide_index=True)
         st.download_button("Download valid records for approval",
-                           excel_bytes({"Valid_Records": valid_df}),
+                           excel_bytes({"Valid_Records": review_df}),
                            "validated_records.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.checkbox("I have reviewed these records and approve this export", key="approval")
